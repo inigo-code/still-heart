@@ -162,7 +162,7 @@ input[type="checkbox"]:indeterminate::before { height: 2px; clip-path: none; tra
 .hint.bad { color: var(--danger); }
 .hint.warn { color: var(--warn); }
 .hint b { color: var(--text); font-weight: 600; }
-.banner { margin-bottom: 16px; padding: 10px 14px; border: 1px solid rgba(233, 179, 95, 0.34); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 13.5px; font-weight: 600; }
+.banner { margin-bottom: 20px; padding: 10px 14px; border: 1px solid rgba(233, 179, 95, 0.34); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 13.5px; font-weight: 600; }
 .banner.critical { border-color: rgba(240, 138, 124, 0.45); background: var(--danger-soft); color: var(--danger); }
 
 /* ---------- queue and history ---------- */
@@ -248,11 +248,11 @@ select.title-select:hover { background-color: var(--raised); }
 .wall::after { content: ""; flex: 1e6 1 0; }
 .wall .empty { flex: 1 0 100%; }
 .shot { --r: 1; position: relative; flex: var(--r) 1 calc(var(--r) * var(--row)); min-width: 0; height: var(--row); padding: 0; overflow: hidden; border: 0; border-radius: 6px; background: var(--surface); color: var(--text); content-visibility: auto; contain-intrinsic-size: auto calc(var(--r) * var(--row)) auto var(--row); }
-.shot img { display: block; width: 100%; height: 100%; object-fit: cover; transition: transform 0.45s var(--ease), opacity 0.2s; }
+.shot img { display: block; width: 100%; height: 100%; object-fit: cover; clip-path: inset(0); transition: transform 0.45s var(--ease), clip-path 0.2s var(--ease), opacity 0.2s; }
 .shot:hover img { transform: scale(1.02); }
 .shot::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px rgba(255, 240, 225, 0.07); pointer-events: none; }
 .shot:focus-visible::after { box-shadow: inset 0 0 0 2px var(--text); }
-.shot.is-on img { transform: scale(0.94); border-radius: 4px; }
+.shot.is-on img { transform: none; clip-path: inset(4px round 3px); }
 .shot.is-on { background: var(--accent); }
 .shot.is-on::after { box-shadow: inset 0 0 0 3px var(--accent); }
 .shot .cap { position: absolute; inset: auto 0 0; padding: 26px 10px 8px; overflow: hidden; background: linear-gradient(transparent, rgba(8, 7, 6, 0.86)); font-size: 12px; font-weight: 500; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
