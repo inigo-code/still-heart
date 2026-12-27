@@ -7,10 +7,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
-from app import jobs, settings, signin
+from app import jobs, settings, signin, words
 from app.paths import DATA_DIR, EXTRACTORS_PATH, ensure_dirs
 from app.runtime import (
     LOCAL_GDL,
@@ -37,30 +38,11 @@ _procs: dict[str, subprocess.Popen] = {}
 _proc_lock = threading.Lock()
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-_ERROR_HINTS = (
-    ("refresh-token", "Pixiv needs your account. Open Settings, then Accounts, and sign in to Pixiv."),
-    ("401", "This site needs your account. Open Settings, then Accounts, and sign in."),
-    ("unauthorized", "This site needs your account. Open Settings, then Accounts, and sign in."),
-    ("redirect to home", "The site rejected your session — log out and log back in inside your browser, then retry. If it keeps failing, your IP may be flagged: try a proxy in Settings."),
-    ("403 forbidden", "The site refused the request (cookies expired or bot check) — re-login in your browser, or use a proxy in Settings"),
-    ("challenge", "Site sent a bot challenge (Cloudflare) — retry later, or use cookies from your browser"),
-    ("unsupported url", "No extractor for this URL — check the Sites tab for the correct URL format"),
-    ("rate-limit", "Rate limited by the site — wait a bit, raise 'Pause between requests' in Settings"),
-    ("429", "Rate limited by the site — wait a bit, raise 'Pause between requests' in Settings"),
-    ("login required", "This site needs your account. Open Settings, then Accounts, and sign in."),
-    ("authentication", "This site needs your account. Open Settings, then Accounts, and sign in."),
-)
+NO_ENGINE = "The downloader is missing. Put gallery-dl.exe next to Still Heart, then open it again."
 
 
 def _friendly_error(text: str) -> str:
-    t = (text or "").strip()
-    low = t.lower()
-    for needle, hint in _ERROR_HINTS:
-        if needle in low:
-            return f"{t[:280]} — {hint}"
-    return t
+    return words.gallery(text)
 
 
 def _tail_problem(stderr: str) -> str:
@@ -69,7 +51,7 @@ def _tail_problem(stderr: str) -> str:
         text = line.strip()
         low = text.lower()
         if text and ("[error]" in low or "[warning]" in low or "exception" in low):
-            return _friendly_error(text[:400])
+            return text[:400]
     return ""
 
 
@@ -382,7 +364,7 @@ def write_config(path: Path, cfg: dict, *, scan: bool = False, range_spec: str =
 def _cmd_base(cfg: dict, config_path: Path, *, scan: bool) -> list[str]:
     gdl = find_gallery_dl()
     if not gdl:
-        raise RuntimeError("gallery-dl was not found. Place gallery-dl.exe next to Still Heart or in bin\\.")
+        raise RuntimeError(NO_ENGINE)
     cmd = list(gdl) + [
         "--ignore-config",
         "-c",
@@ -460,9 +442,23 @@ def kill_job(job_id: str) -> None:
 
 def kill_all() -> None:
     with _proc_lock:
-        ids = list(_procs)
-    for job_id in ids:
-        kill_job(job_id)
+        running = {job_id: proc.pid for job_id, proc in _procs.items() if proc.poll() is None}
+    for job_id in running:
+        jobs.request_stop(job_id)
+    if not running:
+        return
+    if sys.platform != "win32":
+        for job_id in running:
+            kill_job(job_id)
+        return
+    # One call for all of them, so closing the app doesn't wait on each in turn.
+    cmd = ["taskkill", "/T", "/F"]
+    for pid in running.values():
+        cmd += ["/PID", str(pid)]
+    try:
+        subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def _register(job_id: str, proc: subprocess.Popen) -> None:
@@ -541,10 +537,6 @@ def _consume_download_line(job_id: str, line: str, started: float, base: Path) -
         title = current.get("title") or ""
         if not title or title == current.get("url"):
             fields["title"] = _job_title(candidate, base)
-    ext_match = RE_EXTRACTOR.match(text)
-    if ext_match and ext_match.group(1) not in {"download", "downloader.http", "gallery-dl", "urllib3"}:
-        if not current.get("extractor"):
-            fields["extractor"] = ext_match.group(1)
     jobs.update_job(job_id, **fields)
 
 
@@ -621,8 +613,10 @@ def run_job(job_id: str) -> None:
         proc = _spawn(cmd)
         _register(job_id, proc)
 
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
+        # Only what the end of the job still needs: lines that weren't a picture,
+        # and the last messages. A long album prints many megabytes.
+        stdout_chunks: deque[str] = deque(maxlen=20000 if kind == "scan" else 400)
+        stderr_chunks: deque[str] = deque(maxlen=400)
         # "Load more" re-runs a scan with the next range and appends to it.
         existing = (jobs.get_items(job_id) or []) if kind == "scan" else []
         scan_index = max(int(it.get("index") or 0) for it in existing) + 1 if existing else range_start(range_spec)
@@ -664,7 +658,7 @@ def run_job(job_id: str) -> None:
             if proc.stdout is None:
                 return
             for line in proc.stdout:
-                stdout_chunks.append(line)
+                listed = False
                 if kind == "scan":
                     text = line.strip()
                     if text:
@@ -674,6 +668,7 @@ def run_job(job_id: str) -> None:
                             raw = None
                         if raw is not None:
                             item = item_from_message(raw, scan_index)
+                            listed = item is not None
                             if item and (item.get("url") or item.get("filename")) and not is_repeat_child(item):
                                 file_pos = number_items([item], scan_index, file_pos)
                                 jobs.update_job(job_id, add_item=item, quiet=True)
@@ -697,6 +692,8 @@ def run_job(job_id: str) -> None:
                     progress = (jobs.peek(job_id) or {}).get("progress") or {}
                     if wanted and int(progress.get("saved") or 0) + int(progress.get("skipped") or 0) >= wanted:
                         note_reached()
+                if not listed:
+                    stdout_chunks.append(line)
                 if jobs.should_stop(job_id):
                     break
 
@@ -763,7 +760,7 @@ def run_job(job_id: str) -> None:
             errors = parse_dump_errors(stdout) or parse_dump_errors(stderr)
             if not items:
                 err = errors[0] if errors else ((stderr or stdout).strip().splitlines() or ["Scan returned no files"])[-1][:400]
-                jobs.update_job(job_id, status="error", error=_friendly_error(err), ended_at=time.time(), pid=None)
+                jobs.update_job(job_id, status="error", error=_friendly_error(err), problem=err, log_line=err, ended_at=time.time(), pid=None)
                 return
             partial = bool(errors) or code not in (0, None)
             title = job.get("title") or job.get("url")
@@ -778,7 +775,8 @@ def run_job(job_id: str) -> None:
             jobs.update_job(
                 job_id,
                 status="partial" if partial else "done",
-                error=errors[0] if errors else "",
+                error=words.gallery(errors[0], "Some of this album couldn't be read. Scan again to get the rest.") if errors else "",
+                problem=errors[0] if errors else "",
                 items=items,
                 title=title,
                 author=author,
@@ -808,7 +806,8 @@ def run_job(job_id: str) -> None:
             jobs.update_job(
                 job_id,
                 status=status,
-                error=problem,
+                error=words.gallery(problem, words.SOME_MISSING) if status == "partial" else "",
+                problem=problem,
                 ended_at=time.time(),
                 pid=None,
                 progress={"percent": 100 if status == "done" else (current.get("progress") or {}).get("percent")},
@@ -821,9 +820,10 @@ def run_job(job_id: str) -> None:
                 break
         if not err:
             err = (stderr or stdout).strip().splitlines()[-1][:400] if (stderr or stdout).strip() else f"gallery-dl exited {code}"
-        jobs.update_job(job_id, status="error", error=_friendly_error(err), ended_at=time.time(), pid=None)
+        jobs.update_job(job_id, status="error", error=_friendly_error(err), problem=err, log_line=err, ended_at=time.time(), pid=None)
     except Exception as exc:
-        jobs.update_job(job_id, status="error", error=str(exc)[:400], ended_at=time.time(), pid=None)
+        reason = words.plain(exc, "The downloader didn't start. Update it in Settings, then try again.")
+        jobs.update_job(job_id, status="error", error=reason, log_line=f"{type(exc).__name__}: {exc}"[:400], ended_at=time.time(), pid=None)
     finally:
         _unregister(job_id)
         try:
@@ -922,7 +922,7 @@ def check_engine() -> dict:
     ensure_local_gallery_dl()
     gdl = find_gallery_dl()
     if not gdl:
-        raise RuntimeError("gallery-dl was not found")
+        raise RuntimeError(NO_ENGINE)
     current = gallery_dl_version()
     proc = subprocess.run(
         gdl + ["--update-check"],
@@ -968,10 +968,7 @@ def is_updating() -> bool:
 def update_engine() -> dict:
     ensure_local_gallery_dl()
     if not can_self_update():
-        raise RuntimeError(
-            "This copy of gallery-dl cannot self-update. "
-            "The portable app uses gallery-dl.exe next to StillHeart.exe."
-        )
+        raise RuntimeError("This copy of the downloader can't update itself.")
     # Windows locks a running exe, so the update would fail (or a job would
     # start mid-update). Raise the flag first so the scheduler can't race us.
     if _updating.is_set():
@@ -980,7 +977,7 @@ def update_engine() -> dict:
     try:
         time.sleep(0.4)  # let a scheduler pass that read the flag before we set it finish
         if jobs.active_count():
-            raise RuntimeError("Stop or finish the running downloads before updating gallery-dl.")
+            raise RuntimeError("Stop the running downloads first, then update.")
         return _run_update()
     finally:
         _updating.clear()
@@ -989,7 +986,7 @@ def update_engine() -> dict:
 def _run_update() -> dict:
     gdl = find_gallery_dl()
     if not gdl:
-        raise RuntimeError("gallery-dl was not found")
+        raise RuntimeError(NO_ENGINE)
     # Update the persistent exe, not a temp unpack.
     target = LOCAL_GDL if LOCAL_GDL.is_file() else Path(gdl[0])
     cmd = [str(target), "--update"]
@@ -1003,6 +1000,9 @@ def _run_update() -> dict:
         env=_env(),
     )
     log = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    if proc.returncode:
+        print(log, flush=True)
+        raise RuntimeError(words.gallery(log, "The update didn't finish. Try again in a while."))
     invalidate_runtime()
     current = gallery_dl_version()
     _update_state.update(

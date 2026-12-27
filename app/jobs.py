@@ -4,22 +4,35 @@ import json
 import os
 import time
 import uuid
-from copy import deepcopy
-from threading import Lock
+from pathlib import Path
+from threading import Lock, Timer
 from typing import Any
 
-from app import signin
+from app import signin, words
 from app.paths import moved_path, HISTORY_PATH, SCANS_PATH, ensure_dirs
 
 TERMINAL = {"done", "error", "stopped", "partial"}
 ACTIVE = {"queued", "starting", "scanning", "downloading", "stopping"}
 # "Load more" appends to one scan, so keep enough for several pages.
 SCAN_ITEMS_KEPT = 2000
+HISTORY_KEPT = 120
+
+# A burst of changes, such as 80 pasted links, is saved once.
+SAVE_DELAY = 0.4
 
 _lock = Lock()
 _jobs: dict[str, dict[str, Any]] = {}
 _listeners: list = []
 _revision = 0
+_saved_files = 0
+# job id -> the revision its last change belongs to
+_touched: dict[str, int] = {}
+# job id -> its files as a set, so a long list isn't searched for each new one
+_file_sets: dict[str, set[str]] = {}
+_items_changed = False
+_save_gate = Lock()
+_write_gate = Lock()
+_saver: Timer | None = None
 # job id -> (files counted, finished?, total bytes)
 _size_cache: dict[str, tuple[int, bool, int]] = {}
 _speed_state: dict[str, tuple[float, int, float]] = {}
@@ -27,6 +40,25 @@ _speed_state: dict[str, tuple[float, int, float]] = {}
 
 def revision() -> int:
     return _revision
+
+
+def saved_count() -> int:
+    """Goes up whenever a download saves a file."""
+    return _saved_files
+
+
+def _touch(job_id: str) -> None:
+    # Called with the lock held. A quiet change is sent with the next loud one.
+    _touched[job_id] = _revision + 1
+
+
+def _forget(job_id: str) -> None:
+    global _items_changed
+    job = _jobs.pop(job_id, None)
+    if job and job.get("kind") == "scan":
+        _items_changed = True
+    for store in (_size_cache, _speed_state, _touched, _file_sets):
+        store.pop(job_id, None)
 
 
 def _now() -> float:
@@ -37,7 +69,7 @@ def new_id() -> str:
     return uuid.uuid4().hex[:10]
 
 
-def _card_note(job: dict[str, Any], log: list) -> str:
+def _card_note(job: dict[str, Any]) -> str:
     kind = job.get("kind")
     progress = job.get("progress") or {}
     if kind == "scan":
@@ -48,6 +80,8 @@ def _card_note(job: dict[str, Any], log: list) -> str:
             return f"{found} files in preview"
     saved = int(progress.get("saved") or 0)
     skipped = int(progress.get("skipped") or 0)
+    if job.get("checked_again") and job.get("status") == "done":
+        return f"{saved} new" if saved else "Nothing new"
     total = progress.get("total")
     if total:
         return f"{saved} of {total} saved"
@@ -56,16 +90,12 @@ def _card_note(job: dict[str, Any], log: list) -> str:
         return f"{saved} saved{extra}"
     if job.get("status") in {"downloading", "starting"}:
         return "Downloading…"
-    last = str(log[-1]).strip() if log else ""
-    if last.startswith("#") or last.startswith("--") or "gallery-dl" in last:
-        return ""
-    return last[:120]
+    return ""
 
 
 def snapshot(job: dict[str, Any]) -> dict[str, Any]:
     items = job.get("items") or []
     thumbs = [it.get("thumb") for it in items[:8] if isinstance(it, dict) and it.get("thumb")]
-    log = job.get("log") or []
     return {
         "id": job.get("id"),
         "url": job.get("url"),
@@ -89,7 +119,7 @@ def snapshot(job: dict[str, Any]) -> dict[str, Any]:
         "pid": job.get("pid"),
         "from_scan": job.get("from_scan"),
         "parent": job.get("parent"),
-        "status_line": _card_note(job, log),
+        "status_line": _card_note(job),
     }
 
 
@@ -149,6 +179,36 @@ def all_jobs() -> list[dict[str, Any]]:
         snap["size_speed"] = round(_live_speed(snap["id"], snap["size"], snap.get("status") or ""))
     rows.sort(key=lambda r: r[0].get("created_at") or 0, reverse=True)
     return [r[0] for r in rows]
+
+
+def changes(since: int) -> dict[str, Any]:
+    """Jobs that changed after a revision, and the order of the whole list."""
+    with _lock:
+        now = _revision
+        ordered = sorted(_jobs.items(), key=lambda pair: pair[1].get("created_at") or 0, reverse=True)
+        ids = [jid for jid, _job in ordered]
+        rows = [
+            (snapshot(job), list(job.get("files") or []))
+            for jid, job in ordered
+            if since < 0 or _touched.get(jid, 0) > since
+        ]
+    for snap, paths in rows:
+        snap["size"] = _files_size(snap["id"], paths, snap.get("status") or "")
+        snap["size_speed"] = round(_live_speed(snap["id"], snap["size"], snap.get("status") or ""))
+    return {"rev": now, "ids": ids, "jobs": [r[0] for r in rows]}
+
+
+def overall() -> tuple[int, float | None]:
+    """Running jobs, and how far along they are together. None when that isn't known."""
+    with _lock:
+        running = [
+            (job.get("progress") or {}).get("percent")
+            for job in _jobs.values()
+            if job.get("status") in ACTIVE and job.get("status") != "queued"
+        ]
+    if not running or any(percent is None for percent in running):
+        return len(running), None
+    return len(running), sum(float(percent) for percent in running) / (100 * len(running))
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
@@ -258,6 +318,7 @@ def create_job(
         if extra:
             job.update(extra)
         _jobs[job["id"]] = job
+        _touch(job["id"])
         copied = snapshot(job)
     _persist()
     _notify()
@@ -277,12 +338,14 @@ def take_queued() -> dict[str, Any] | None:
         job = waiting[0]
         job["status"] = "starting"
         job["started_at"] = _now()
+        _touch(job["id"])
         copied = snapshot(job)
     _notify()
     return copied
 
 
 def update_job(job_id: str, **fields: Any) -> dict[str, Any] | None:
+    global _items_changed, _saved_files
     quiet = bool(fields.pop("quiet", False))
     with _lock:
         job = _jobs.get(job_id)
@@ -299,14 +362,23 @@ def update_job(job_id: str, **fields: Any) -> dict[str, Any] | None:
         add_file = fields.pop("add_file", None)
         if add_file:
             path = str(add_file)
-            if path not in job["files"]:
+            known = _file_sets.get(job_id)
+            if known is None or len(known) != len(job["files"]):
+                known = _file_sets[job_id] = set(job["files"])
+            if path not in known:
+                known.add(path)
                 job["files"].append(path)
+                _saved_files += 1
                 if not job.get("output_path"):
                     job["output_path"] = path
         add_item = fields.pop("add_item", None)
         if add_item:
             job["items"].append(add_item)
+            _items_changed = True
+        if "items" in fields:
+            _items_changed = True
         job.update(fields)
+        _touch(job_id)
         copied = snapshot(job)
     if not quiet:
         _notify()
@@ -332,6 +404,7 @@ def request_stop(job_id: str) -> dict[str, Any] | None:
             job["ended_at"] = _now()
         else:
             job["status"] = "stopping"
+        _touch(job_id)
         copied = snapshot(job)
     _notify()
     return copied
@@ -344,10 +417,14 @@ def should_stop(job_id: str) -> bool:
 
 
 def requeue_job(job_id: str) -> dict[str, Any] | None:
+    global _items_changed
     with _lock:
         job = _jobs.get(job_id)
         if not job or job.get("status") not in TERMINAL:
             return None
+        again = job.get("kind") != "scan" and job.get("status") == "done"
+        job["checked_again"] = again
+        job["problem"] = ""
         job["status"] = "queued"
         job["error"] = ""
         job["stop_reason"] = ""
@@ -359,8 +436,10 @@ def requeue_job(job_id: str) -> dict[str, Any] | None:
             # The re-run lists the album again; keeping old items would double them.
             # Start again from the first page, or Load more's range loses the start.
             job["items"] = []
+            _items_changed = True
             job["range"] = job.pop("first_range", job.get("range") or "")
-        else:
+        elif not again:
+            # Checking a finished album for new files keeps what it already saved.
             job["files"] = []
             job["output_path"] = ""
             job["thumbnail"] = ""
@@ -374,6 +453,7 @@ def requeue_job(job_id: str) -> dict[str, Any] | None:
             "eta": None,
             "elapsed": 0,
         }
+        _touch(job_id)
         copied = snapshot(job)
     _persist()
     _notify()
@@ -390,11 +470,13 @@ def extend_scan(job_id: str, range_spec: str) -> dict[str, Any] | None:
         job["status"] = "queued"
         job["range"] = range_spec
         job["error"] = ""
+        job["problem"] = ""
         job["stop_reason"] = ""
         job["stop_requested"] = False
         job["ended_at"] = None
         job["started_at"] = None
         job["pid"] = None
+        _touch(job_id)
         copied = snapshot(job)
     _persist()
     _notify()
@@ -432,9 +514,7 @@ def clear_history() -> int:
     with _lock:
         ids = [jid for jid, job in _jobs.items() if job.get("status") in TERMINAL]
         for jid in ids:
-            _jobs.pop(jid, None)
-            _size_cache.pop(jid, None)
-            _speed_state.pop(jid, None)
+            _forget(jid)
         count = len(ids)
     _persist()
     _notify()
@@ -448,9 +528,7 @@ def remove_job(job_id: str) -> bool:
             return False
         if job.get("status") in ACTIVE and job.get("status") != "queued":
             return False
-        _jobs.pop(job_id, None)
-        _size_cache.pop(job_id, None)
-        _speed_state.pop(job_id, None)
+        _forget(job_id)
     _persist()
     _notify()
     return True
@@ -463,8 +541,8 @@ def subscribe(callback) -> None:
 
 def _notify() -> None:
     global _revision
-    _revision += 1
     with _lock:
+        _revision += 1
         if not _listeners:
             return
         listeners = list(_listeners)
@@ -476,72 +554,122 @@ def _notify() -> None:
             pass
 
 
-def _persist() -> None:
-    ensure_dirs()
+def _trim() -> None:
+    """Keep the newest 120 finished jobs."""
     with _lock:
         finished = sorted(
-            (j for j in _jobs.values() if j.get("status") not in ACTIVE),
-            key=lambda j: j.get("created_at") or 0,
+            (job.get("created_at") or 0, jid) for jid, job in _jobs.items() if job.get("status") not in ACTIVE
         )
-        for old in finished[: max(0, len(finished) - 120)]:
-            _jobs.pop(old["id"], None)
-            _size_cache.pop(old["id"], None)
-            _speed_state.pop(old["id"], None)
-        serializable = []
-        for job in _jobs.values():
-            item = deepcopy(job)
-            item.pop("log", None)
-            if item.get("kind") != "scan":
-                item["items"] = []
-            elif isinstance(item.get("items"), list) and len(item["items"]) > SCAN_ITEMS_KEPT:
-                item["items"] = item["items"][:SCAN_ITEMS_KEPT]
-            serializable.append(item)
-    tmp = HISTORY_PATH.with_suffix(".json.tmp")
+        for _made, jid in finished[: max(0, len(finished) - HISTORY_KEPT)]:
+            _forget(jid)
+
+
+def _persist() -> None:
+    """Save the list shortly, together with any changes that follow."""
+    global _saver
+    _trim()
+    with _save_gate:
+        if _saver is None:
+            _saver = Timer(SAVE_DELAY, _save, args=(HISTORY_PATH, SCANS_PATH))
+            _saver.daemon = True
+            _saver.start()
+
+
+def flush() -> None:
+    """Save now, before the app closes."""
+    with _save_gate:
+        waiting = _saver
+        if waiting is not None:
+            waiting.cancel()
+    if waiting is not None:
+        _save(HISTORY_PATH, SCANS_PATH)
+
+
+def _write_json(path: Path, data: list) -> bool:
+    tmp = path.with_suffix(".json.tmp")
     try:
-        tmp.write_text(json.dumps(serializable[-120:], indent=2), encoding="utf-8")
-        os.replace(tmp, HISTORY_PATH)
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        return False
+
+
+def _save(history: Path, scans: Path) -> None:
+    global _saver, _items_changed
+    with _save_gate:
+        _saver = None
+    with _write_gate:
+        with _lock:
+            rows = []
+            for job in _jobs.values():
+                row = {key: value for key, value in job.items() if key not in {"log", "items"}}
+                row["files"] = list(job.get("files") or [])
+                row["progress"] = dict(job.get("progress") or {})
+                rows.append(row)
+            pictures = None
+            if _items_changed:
+                pictures = [
+                    {"id": jid, "items": list(job.get("items") or [])[:SCAN_ITEMS_KEPT]}
+                    for jid, job in _jobs.items()
+                    if job.get("kind") == "scan" and job.get("items")
+                ]
+                _items_changed = False
+        # The scanned pictures go first: the list alone no longer holds them.
+        if pictures is not None and not _write_json(scans, pictures):
+            with _lock:
+                _items_changed = True
+            return
+        _write_json(history, rows)
+
+
+def _read_list(path: Path) -> list[dict[str, Any]]:
     try:
-        scans = [j for j in serializable if j.get("kind") == "scan"]
-        SCANS_PATH.write_text(json.dumps(scans[-8:], indent=2), encoding="utf-8")
-    except OSError:
-        pass
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict) and item.get("id")]
+
+
+def _restore(item: dict[str, Any]) -> None:
+    """Put one saved job back, whatever state its saved values are in."""
+    if item.get("status") in ACTIVE:
+        item["status"] = "stopped"
+        item["error"] = item.get("error") or "Interrupted when Still Heart closed."
+        item["ended_at"] = item.get("ended_at") or _now()
+    for key, empty in (("log", list), ("files", list), ("items", list), ("progress", dict)):
+        if not isinstance(item.get(key), empty):
+            item[key] = empty()
+    for key in ("output_path", "thumbnail"):
+        item[key] = moved_path(item[key]) if isinstance(item.get(key), str) else ""
+    item["files"] = [moved_path(path) for path in item["files"] if isinstance(path, str)]
+    item["pid"] = None
+    if item.get("error"):
+        item["error"] = words.kept(str(item["error"]), words.SOME_MISSING if item.get("status") == "partial" else words.NOTHING_SENT)
+    _jobs[item["id"]] = item
 
 
 def load_history() -> None:
+    global _items_changed
     ensure_dirs()
     with _lock:
         if _jobs:
             return
-        for path in (HISTORY_PATH, SCANS_PATH):
-            if not path.exists():
-                continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, list):
-                continue
-            for item in data:
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                if item["id"] in _jobs:
-                    continue
-                if item.get("status") in ACTIVE:
-                    item["status"] = "stopped"
-                    item["error"] = item.get("error") or "Interrupted when Still Heart closed."
-                    item["ended_at"] = item.get("ended_at") or _now()
-                item.setdefault("log", [])
-                item.setdefault("files", [])
-                item.setdefault("items", [])
-                item.setdefault("progress", {})
-                for key in ("output_path", "thumbnail"):
-                    if isinstance(item.get(key), str):
-                        item[key] = moved_path(item[key])
-                if isinstance(item.get("files"), list):
-                    item["files"] = [moved_path(path) if isinstance(path, str) else path for path in item["files"]]
-                _jobs[item["id"]] = item
+        for item in _read_list(HISTORY_PATH):
+            if item["id"] not in _jobs:
+                _restore(item)
+        for item in _read_list(SCANS_PATH):
+            known = _jobs.get(item["id"])
+            if known is None:
+                # Earlier versions kept whole scans here. A bare list of pictures has no link.
+                if item.get("url"):
+                    _restore(item)
+            elif not known["items"] and isinstance(item.get("items"), list):
+                known["items"] = item["items"]
+        _items_changed = True

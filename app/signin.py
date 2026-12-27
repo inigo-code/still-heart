@@ -291,7 +291,7 @@ def needs(job: dict) -> str:
     """Which site to offer sign-in for, when a job failed for want of an account."""
     if job.get("status") not in {"error", "partial"}:
         return ""
-    if not NEEDS_SIGN_IN.search(str(job.get("error") or "")):
+    if not NEEDS_SIGN_IN.search(f"{job.get('error') or ''} {job.get('problem') or ''}"):
         return ""
     site = site_for(str(job.get("url") or ""))
     return site.id if site else ""
@@ -597,7 +597,7 @@ def start(site_id: str, gallery_dl: list[str], env: dict) -> None:
     if not available():
         raise ValueError("Sign-in opens inside the Still Heart window.")
     if site.how == "oauth" and not gallery_dl:
-        raise ValueError("gallery-dl was not found.")
+        raise ValueError("The downloader is missing. Put gallery-dl.exe next to Still Heart, then open it again.")
     _claim(site.id, site.name)
     if site.how == "oauth":
         job = lambda: _oauth_flow(site, gallery_dl, env)

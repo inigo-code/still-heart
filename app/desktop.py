@@ -54,9 +54,9 @@ def _attach_stdio() -> None:
 if getattr(sys, "frozen", False):
     _attach_stdio()
 
-from app import APP_NAME
+from app import APP_NAME, jobs, winui
 from app.main import app
-from app.paths import WEB_DIR, ensure_dirs
+from app.paths import DATA_DIR, WEB_DIR, ensure_dirs
 
 
 def _message_box(text: str, title: str = "Still Heart", yes_no: bool = False) -> bool:
@@ -110,7 +110,8 @@ def _webview2_installed() -> bool:
 
 def _fail(kind: str, detail: str = "") -> None:
     log = _log_path()
-    extra = f"\n\nDetails:\n{detail}" if detail else ""
+    if detail:
+        print(f"{kind}: {detail}", flush=True)
     if kind == "webview2":
         msg = (
             "Still Heart needs Microsoft Edge WebView2 to open its window.\n\n"
@@ -125,19 +126,36 @@ def _fail(kind: str, detail: str = "") -> None:
     if kind == "server":
         msg = (
             "Still Heart could not start its downloader.\n\n"
-            "First launch can take 15–30 seconds. Try once more.\n"
-            "Windows Defender may have blocked the unpack — allow the app if asked.\n\n"
-            f"A log was written to:\n{log}"
-            f"{extra}"
+            "The first launch can take up to 30 seconds. Try once more.\n"
+            "If Windows Security asks about Still Heart, allow it.\n\n"
+            f"What went wrong is written in:\n{log}"
         )
         _message_box(msg)
         return
     msg = (
-        "Still Heart could not open.\n\n"
-        f"{detail or 'Unknown error.'}\n\n"
-        f"A log was written to:\n{log}"
+        "Still Heart could not open. Try once more.\n\n"
+        f"What went wrong is written in:\n{log}"
     )
     _message_box(msg)
+
+
+def _follow_jobs(closed: threading.Event) -> None:
+    """Show the downloads' progress on the taskbar button, and light it when they finish."""
+    shown: float | None = None
+    working = False
+    while not closed.wait(0.8):
+        try:
+            count, ratio = jobs.overall()
+            wanted = None if not count else -1.0 if ratio is None else round(ratio, 2)
+            if wanted != shown:
+                winui.set_taskbar(wanted)
+                shown = wanted
+            if working and not count:
+                winui.call_attention()
+            working = bool(count)
+        except Exception:
+            traceback.print_exc()
+            return
 
 
 def _wait(url: str, tries: int = 120) -> None:
@@ -243,15 +261,25 @@ def main() -> None:
                 pass
 
         print("opening window", flush=True)
-        webview.create_window(
+        place = DATA_DIR / "window.json"
+        closed = threading.Event()
+        window = webview.create_window(
             APP_NAME,
             page,
-            width=1320,
-            height=900,
+            **winui.saved_place(place, 1320, 900, (1020, 700)),
             min_size=(1020, 700),
-            confirm_close=True,
             background_color="#100f0e",
+            localization={"global.quitConfirmation": "Still Heart is still downloading. Close it and stop?"},
         )
+
+        def closing() -> None:
+            # Closing only asks when it would interrupt something.
+            window.confirm_close = jobs.overall()[0] > 0
+            winui.save_place(place)
+
+        window.events.closing += closing
+        window.events.closed += closed.set
+        threading.Thread(target=_follow_jobs, args=(closed,), daemon=True).start()
         icon = WEB_DIR / "stills.ico"
         print(f"icon={icon} exists={icon.is_file()}", flush=True)
         webview.start(gui="edgechromium", icon=str(icon) if icon.is_file() else None)
@@ -267,6 +295,7 @@ def main() -> None:
         from app import engine
 
         engine.kill_all()
+        jobs.flush()
 
 
 if __name__ == "__main__":

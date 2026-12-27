@@ -81,6 +81,8 @@ def _version(cmd: list[str]) -> str:
             timeout=8,
             creationflags=flags,
         )
+        if proc.returncode:
+            return ""
         text = (proc.stdout or proc.stderr or "").strip().splitlines()
         return text[0].strip() if text else ""
     except (OSError, subprocess.TimeoutExpired, UnicodeError):

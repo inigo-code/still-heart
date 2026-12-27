@@ -82,7 +82,7 @@ def _tick() -> None:
     if min_free and disk["free_gb"] < min_free:
         level = "critical"
         blocked = True
-        alerts.append(f"Only {disk['free_gb']} GB free — downloads paused until you free space.")
+        alerts.append(f"Only {disk['free_gb']} GB free. Downloads are paused until you free some space.")
     elif warn_free and disk["free_gb"] < warn_free:
         level = "warn"
         alerts.append(f"{disk['free_gb']} GB free on the download drive.")

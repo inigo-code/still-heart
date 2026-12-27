@@ -28,6 +28,9 @@ Windows needs [WebView2](https://developer.microsoft.com/en-us/microsoft-edge/we
 1. Paste one or more gallery / album / profile URLs.
 2. **Scan** lists the files in a thumbnail grid — tick what you want, then download (the BID workflow).
 3. **Grab** skips preview and saves the whole set.
+4. **Library** shows everything saved. Click a picture to see it large, and click again for its real size.
+
+Ctrl+1 to Ctrl+6 change the page, Ctrl+Enter grabs, Ctrl+Shift+Enter scans, Ctrl+F finds, and Ctrl+O opens the folder.
 
 Login walls (Instagram, Pixiv, X, etc.): open Settings, then Accounts, and sign in from inside the app. If a site refuses that, export a Netscape `cookies.txt` or pick your browser under Settings.
 

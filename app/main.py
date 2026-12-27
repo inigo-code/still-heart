@@ -23,11 +23,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app import APP_AUTHOR, APP_CREDIT, APP_NAME, APP_TAGLINE, __version__, dialogs, engine, guards, jobs, recycle, scheduler, settings, signin
+from app import APP_AUTHOR, APP_CREDIT, APP_NAME, APP_TAGLINE, __version__, dialogs, engine, guards, jobs, library, recycle, scheduler, settings, signin, words
 from app.paths import DATA_DIR, WEB_DIR, ensure_dirs, free_port
 from app.runtime import ensure_local_gallery_dl, find_ffmpeg, invalidate_runtime, runtime_report, warm_runtime
 
@@ -43,8 +44,10 @@ async def lifespan(_app: FastAPI):
     jobs.load_history()
     guards.start()
     scheduler.start()
+    threading.Thread(target=prune_kept_thumbs, daemon=True).start()
     yield
     engine.kill_all()
+    jobs.flush()
 
 
 app = FastAPI(title=APP_NAME, version=__version__, lifespan=lifespan)
@@ -52,6 +55,16 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+
+
+@app.exception_handler(RequestValidationError)
+async def _bad_request(_request, _error) -> JSONResponse:
+    return JSONResponse({"detail": "Something in that wasn't filled in right. Check it and try again."}, status_code=422)
+
+
+@app.exception_handler(Exception)
+async def _unexpected(_request, error: Exception) -> JSONResponse:
+    return JSONResponse({"detail": words.plain(error)}, status_code=500)
 
 
 @app.middleware("http")
@@ -107,6 +120,10 @@ class SettingsIn(BaseModel):
 
 class OpenIn(BaseModel):
     path: str = ""
+
+
+class PathsIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=500)
 
 
 class SignInIn(BaseModel):
@@ -174,18 +191,18 @@ def clean_range(raw: str | None) -> str:
     if text.lower() in {"", "all", "*"}:
         return ""
     if not RE_RANGE.match(text) or not re.search(r"\d", text):
-        raise HTTPException(400, "Range must look like 1-80, 5, or 1-10,25-30 (or leave it blank for all)")
+        raise HTTPException(400, "A range looks like 1-80, 5, or 1-10,25-30. Leave it blank for everything.")
     return re.sub(r"\s+", "", text)
 
 
 def _require_terms() -> dict:
     cfg = settings.load()
     if not cfg.get("accepted_terms"):
-        raise HTTPException(403, "Accept the terms before downloading")
+        raise HTTPException(403, "Read and accept the first screen before downloading.")
     if guards.snapshot().get("blocked"):
-        raise HTTPException(409, "Not enough free disk space")
+        raise HTTPException(409, "Downloads are paused until there is more free space on the disk.")
     if not runtime_report().get("ok"):
-        raise HTTPException(500, "gallery-dl was not found")
+        raise HTTPException(500, engine.NO_ENGINE)
     return cfg
 
 
@@ -251,7 +268,7 @@ def post_keys(body: KeysIn) -> dict:
     try:
         signin.save_keys(body.site, body.values)
     except (ValueError, OSError) as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, words.plain(exc, "That couldn't be saved. Try again.")) from exc
     return signin.status()
 
 
@@ -278,7 +295,7 @@ def put_settings(body: SettingsIn) -> dict:
 def _enqueue(body: UrlsIn, *, kind: str) -> dict:
     urls, invalid, rest = parse_urls_report(body.url)
     if not urls:
-        raise HTTPException(400, "Paste one or more http(s) gallery, album, or image URLs")
+        raise HTTPException(400, "Paste one or more links that start with http or https.")
     range_spec = clean_range(body.range)
     cfg = _require_terms()
     if kind == "scan" and not range_spec:
@@ -323,7 +340,7 @@ def list_jobs() -> dict:
 def get_job(job_id: str) -> dict:
     job = jobs.get_job(job_id)
     if not job:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     return job
 
 
@@ -331,16 +348,35 @@ def get_job(job_id: str) -> dict:
 def job_items(job_id: str, after: int = -1) -> dict:
     items = jobs.get_items(job_id)
     if items is None:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     if after >= 0:
         items = [it for it in items if int(it.get("index") or 0) > after]
     return {"items": items, "count": len(items)}
 
 
+@app.get("/api/jobs/{job_id}/files")
+def job_files(job_id: str) -> dict:
+    """The pictures and videos a job saved, for looking through them."""
+    if not jobs.get_job(job_id):
+        raise HTTPException(404, "That job is no longer in the list.")
+    found = []
+    for text in jobs.files_of(job_id):
+        ext = text.rpartition(".")[2].lower()
+        if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+            continue
+        try:
+            info = os.stat(text)
+        except OSError:
+            continue
+        kind = "video" if ext in VIDEO_EXTS else "gif" if ext == "gif" else "image"
+        found.append({"name": os.path.basename(text), "path": text, "kind": kind, "size": info.st_size, "mtime": info.st_mtime})
+    return {"files": found}
+
+
 @app.get("/api/jobs/{job_id}/log")
 def job_log(job_id: str) -> dict:
     if not jobs.get_job(job_id):
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     return {"log": jobs.get_log(job_id)}
 
 
@@ -348,7 +384,7 @@ def job_log(job_id: str) -> dict:
 def stop_job(job_id: str) -> dict:
     current = jobs.get_job(job_id)
     if not current:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     engine.kill_job(job_id)
     return jobs.get_job(job_id) or current
 
@@ -357,12 +393,12 @@ def stop_job(job_id: str) -> dict:
 def retry_job(job_id: str) -> dict:
     current = jobs.get_job(job_id)
     if not current:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     if current["status"] not in jobs.TERMINAL:
-        raise HTTPException(409, "Stop it before retrying")
+        raise HTTPException(409, "Stop it first, then try again.")
     retried = jobs.requeue_job(job_id)
     if not retried:
-        raise HTTPException(409, "Could not retry this item")
+        raise HTTPException(409, "This one can't be tried again.")
     return retried
 
 
@@ -370,12 +406,14 @@ def retry_job(job_id: str) -> dict:
 def delete_job(job_id: str, files: bool = False) -> dict:
     current = jobs.get_job(job_id)
     if not current:
-        raise HTTPException(404, "Job not found")
+        raise HTTPException(404, "That job is no longer in the list.")
     if current.get("status") in jobs.ACTIVE and current.get("status") != "queued":
-        raise HTTPException(409, "Stop it before removing")
+        raise HTTPException(409, "Stop it first, then remove it.")
     paths = jobs.files_of(job_id) if files else []
     jobs.remove_job(job_id)
-    return {"ok": True, "recycled": recycle.to_recycle_bin(paths)}
+    recycled = recycle.to_recycle_bin(paths)
+    library.forget()
+    return {"ok": True, "recycled": recycled}
 
 
 @app.post("/api/jobs/stop-all")
@@ -390,23 +428,25 @@ def stop_all() -> dict:
 def clear_history(files: bool = False) -> dict:
     paths = jobs.finished_files() if files else []
     removed = jobs.clear_history()
-    return {"removed": removed, "recycled": recycle.to_recycle_bin(paths)}
+    recycled = recycle.to_recycle_bin(paths)
+    library.forget()
+    return {"removed": removed, "recycled": recycled}
 
 
 @app.post("/api/scans/{job_id}/more")
 def scan_more(job_id: str) -> dict:
     current = jobs.get_job(job_id)
     if not current or current.get("kind") != "scan":
-        raise HTTPException(404, "Scan not found")
+        raise HTTPException(404, "That scan is no longer in the list.")
     if current.get("status") not in jobs.TERMINAL:
-        raise HTTPException(409, "Wait for the scan to finish")
+        raise HTTPException(409, "Wait for the scan to finish.")
     cfg = _require_terms()
     positions = [p for p in map(engine.item_pos, jobs.get_items(job_id) or []) if p]
     start = (max(positions) if positions else 0) + 1
     limit = int(cfg.get("scan_limit") or 240)
     extended = jobs.extend_scan(job_id, f"{start}-{start + limit - 1}")
     if not extended:
-        raise HTTPException(409, "Could not load more for this scan")
+        raise HTTPException(409, "There is nothing more to load for this album.")
     return extended
 
 
@@ -434,12 +474,12 @@ def selection_jobs(items: list[dict], indices: list[int]) -> tuple[str, list[str
 def download_selected(job_id: str, body: SelectedIn) -> dict:
     current = jobs.get_job(job_id)
     if not current or current.get("kind") != "scan":
-        raise HTTPException(404, "Scan not found")
+        raise HTTPException(404, "That scan is no longer in the list.")
     _require_terms()
     indices = sorted({int(i) for i in body.indices if int(i) > 0})
     range_spec, children = selection_jobs(jobs.get_items(job_id) or [], indices)
     if not range_spec and not children:
-        raise HTTPException(400, "Select at least one file")
+        raise HTTPException(400, "Select at least one picture.")
     created: list[dict] = []
     if range_spec:
         created.append(
@@ -483,7 +523,7 @@ def check_engine() -> dict:
     try:
         return engine.check_engine()
     except Exception as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, words.plain(exc, "Couldn't check for updates. Try again in a while.")) from exc
 
 
 @app.post("/api/engine/update")
@@ -491,7 +531,7 @@ def update_engine() -> dict:
     try:
         status = engine.update_engine()
     except Exception as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, words.plain(exc, "The update didn't finish. Try again in a while.")) from exc
     invalidate_runtime()
     return {"engine": status, "runtime": runtime_report(quick=False), "log": status.get("log") or ""}
 
@@ -514,7 +554,7 @@ def open_path(body: OpenIn) -> dict:
     # A file saved before the download folder changed is still this app's own.
     known = jobs.knows_file(str(path))
     if not any(_safe_under(root, path) for root in (settings.output_dir(), DATA_DIR)) and not known:
-        raise HTTPException(403, "That folder is outside your downloads")
+        raise HTTPException(403, "That folder is outside your downloads.")
     if not path.exists():
         # The file was moved or deleted. Its folder is still the useful place.
         if not path.parent.is_dir():
@@ -523,7 +563,7 @@ def open_path(body: OpenIn) -> dict:
     try:
         _reveal(path)
     except OSError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, words.plain(exc, "Windows couldn't open that folder.")) from exc
     return {"ok": True, "path": str(path)}
 
 
@@ -534,7 +574,7 @@ def pick(body: PickIn) -> dict:
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(400, str(exc)) from exc
+        raise HTTPException(400, words.plain(exc, "The file window didn't open. Type the path instead.")) from exc
     return {"path": path}
 
 
@@ -547,45 +587,30 @@ def _safe_under(root: Path, target: Path) -> bool:
 
 
 @app.get("/api/library")
-def library(limit: int = 240, q: str = "", kind: str = "all") -> dict:
+def get_library(
+    limit: int = 120, offset: int = 0, q: str = "", kind: str = "all", sort: str = "newest", fresh: bool = False
+) -> dict:
+    return library.page(
+        settings.output_dir(),
+        query=q,
+        kind=kind,
+        sort=sort,
+        offset=offset,
+        limit=limit,
+        stamp=jobs.saved_count(),
+        fresh=fresh,
+    )
+
+
+@app.post("/api/library/remove")
+def remove_saved(body: PathsIn) -> dict:
+    """Move saved files to the Recycle Bin. Only files in the download folder."""
     root = settings.output_dir()
-    files: list[dict] = []
-    cap = max(24, min(800, int(limit)))
-    needle = q.strip().lower()
-    wanted = kind if kind in {"image", "gif", "video"} else "all"
-    try:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-            for name in filenames:
-                ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-                if ext not in IMAGE_EXTS | VIDEO_EXTS:
-                    continue
-                path = Path(dirpath) / name
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                rel = str(path.relative_to(root)).replace("\\", "/")
-                item_kind = "video" if ext in VIDEO_EXTS else "gif" if ext == "gif" else "image"
-                if wanted != "all" and item_kind != wanted:
-                    continue
-                if needle and needle not in rel.lower() and needle not in name.lower():
-                    continue
-                files.append(
-                    {
-                        "name": name,
-                        "path": str(path),
-                        "rel": rel,
-                        "ext": ext,
-                        "kind": item_kind,
-                        "size": stat.st_size,
-                        "mtime": stat.st_mtime,
-                    }
-                )
-    except OSError:
-        pass
-    files.sort(key=lambda f: f["mtime"], reverse=True)
-    return {"root": str(root), "files": files[:cap], "total": len(files)}
+    recycled = recycle.to_recycle_bin([p for p in body.paths if _safe_under(root, Path(p))])
+    library.forget()
+    if not recycled:
+        raise HTTPException(409, "Windows couldn't move that file. It may be open in another app.")
+    return {"recycled": recycled}
 
 
 @app.get("/api/library/file")
@@ -594,8 +619,8 @@ def library_file(p: str = Query(min_length=1)) -> FileResponse:
     target = Path(p)
     if not target.is_absolute():
         target = root / p
-    if not _safe_under(root, target) or not target.is_file():
-        raise HTTPException(404, "File not found")
+    if not (_safe_under(root, target) or jobs.knows_file(str(target))) or not target.is_file():
+        raise HTTPException(404, "That file isn't there any more.")
     return FileResponse(target)
 
 
@@ -633,7 +658,7 @@ _THUMB_SSL = ssl.create_default_context()
 _THUMB_SSL_LOOSE = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 _THUMB_SSL_LOOSE.check_hostname = False
 _THUMB_SSL_LOOSE.verify_mode = ssl.CERT_NONE
-THUMB_EDGE = 360
+THUMB_EDGE = 480
 THUMB_CACHE_BYTES = 64 * 1024 * 1024
 THUMB_ENTRY_MAX = 2 * 1024 * 1024
 FULL_IMAGE_MAX = 64 * 1024 * 1024
@@ -646,7 +671,7 @@ _thumb_lock = threading.Lock()
 def shrink_thumb(data: bytes, ctype: str, edge: int = THUMB_EDGE) -> tuple[bytes, str]:
     """Downscale an image to a small WebP; returns the input unchanged if it can't."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         return data, ctype
     try:
@@ -655,6 +680,8 @@ def shrink_thumb(data: bytes, ctype: str, edge: int = THUMB_EDGE) -> tuple[bytes
                 return data, ctype
             im.draft("RGB", (edge * 2, edge * 2))
             im.thumbnail((edge, edge))
+            # A photo taken on its side is stored flat, with a note to turn it.
+            im = ImageOps.exif_transpose(im)
             small = im if im.mode in ("RGB", "RGBA") else im.convert("RGBA")
             out = io.BytesIO()
             small.save(out, "WEBP", quality=80)
@@ -731,14 +758,71 @@ def _grab_poster(ffmpeg: str, video: Path, seconds: str) -> bytes:
     return done.stdout
 
 
-def _video_poster(video: Path) -> bytes | None:
-    """One frame from a video, kept so it's only worked out once."""
+KEPT_THUMBS = 160 * 1024 * 1024
+_shrink_slots = threading.Semaphore(4)
+
+
+def _kept_name(path: Path, ending: str) -> Path | None:
+    """Where a file's thumbnail is kept. A changed file gets a new one."""
     try:
-        stat = video.stat()
+        stat = path.stat()
     except OSError:
         return None
-    name = hashlib.sha1(f"{video}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8", "replace")).hexdigest()
-    cached = POSTER_DIR / f"{name}.jpg"
+    name = hashlib.sha1(f"{path}|{stat.st_mtime_ns}|{stat.st_size}".encode("utf-8", "replace")).hexdigest()
+    return POSTER_DIR / f"{name}.{ending}"
+
+
+def _keep(cached: Path, data: bytes) -> None:
+    try:
+        POSTER_DIR.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(data)
+    except OSError:
+        pass
+
+
+def prune_kept_thumbs(limit: int = KEPT_THUMBS) -> None:
+    """Drop the oldest thumbnails once they take more room than they should."""
+    try:
+        kept = sorted((e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(POSTER_DIR) if e.is_file())
+    except OSError:
+        return
+    total = sum(size for _when, size, _path in kept)
+    for _when, size, path in kept:
+        if total <= limit:
+            break
+        try:
+            os.unlink(path)
+            total -= size
+        except OSError:
+            continue
+
+
+def _local_thumb(local: Path) -> tuple[bytes, str] | None:
+    """A small copy of a saved picture, kept on disk so the next visit is quick."""
+    cached = _kept_name(local, "webp")
+    if cached is None:
+        return None
+    try:
+        return cached.read_bytes(), "image/webp"
+    except OSError:
+        pass
+    guess = mimetypes.guess_type(local.name)[0] or "application/octet-stream"
+    # Only a few at once: a full-size photo takes far more memory open than on disk.
+    with _shrink_slots:
+        try:
+            data, ctype = shrink_thumb(local.read_bytes(), guess)
+        except OSError:
+            return None
+    if ctype == "image/webp" and len(data) < THUMB_ENTRY_MAX and local.suffix.lower() != ".webp":
+        _keep(cached, data)
+    return data, ctype
+
+
+def _video_poster(video: Path) -> bytes | None:
+    """One frame from a video, kept so it's only worked out once."""
+    cached = _kept_name(video, "jpg")
+    if cached is None:
+        return None
     try:
         return cached.read_bytes()
     except OSError:
@@ -751,11 +835,7 @@ def _video_poster(video: Path) -> bytes | None:
         data = _grab_poster(str(ffmpeg), video, "1") or _grab_poster(str(ffmpeg), video, "0")
     if not data:
         return None
-    try:
-        POSTER_DIR.mkdir(parents=True, exist_ok=True)
-        cached.write_bytes(data)
-    except OSError:
-        pass
+    _keep(cached, data)
     return data
 
 
@@ -765,7 +845,7 @@ def thumb(request: Request, u: str = Query(min_length=8), full: bool = False) ->
     if fetch_site and fetch_site not in {"same-origin", "same-site", "none"}:
         raise HTTPException(403, "Cross-site thumbnail request blocked")
     local = Path(u)
-    if local.is_file() and _safe_under(settings.output_dir(), local):
+    if local.is_file() and (_safe_under(settings.output_dir(), local) or jobs.knows_file(str(local))):
         ext = local.suffix.lower().lstrip(".")
         if full:
             return FileResponse(local)
@@ -774,7 +854,7 @@ def thumb(request: Request, u: str = Query(min_length=8), full: bool = False) ->
             if poster is None:
                 raise HTTPException(404, "Thumbnail unavailable")
             return Response(content=poster, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
-        cache_key = str(local.resolve())
+        cache_key = f"{local.resolve()}|{local.stat().st_mtime_ns}"
         cached_local = _thumb_cache_get(cache_key)
         headers = {"Cache-Control": "public, max-age=86400"}
         if cached_local is not None:
@@ -783,12 +863,12 @@ def thumb(request: Request, u: str = Query(min_length=8), full: bool = False) ->
         try:
             if local.stat().st_size > THUMB_SOURCE_MAX:
                 return FileResponse(local)
-            raw = local.read_bytes()
         except OSError as exc:
             raise HTTPException(404, "Thumbnail unavailable") from exc
-        # A cut-off file can't be decoded, so a large picture never got a thumbnail.
-        guess = mimetypes.guess_type(local.name)[0] or "application/octet-stream"
-        data, ctype = shrink_thumb(raw, guess)
+        made = _local_thumb(local)
+        if made is None:
+            raise HTTPException(404, "Thumbnail unavailable")
+        data, ctype = made
         _thumb_cache_put(cache_key, (data, ctype))
         return Response(content=data, media_type=ctype, headers=headers)
     headers = {"Cache-Control": "public, max-age=3600"}
@@ -817,12 +897,14 @@ async def events() -> StreamingResponse:
         while True:
             rev = jobs.revision()
             if rev != last_rev:
-                last_rev = rev
-                # all_jobs() stats files on disk; keep that off the event loop.
-                all_jobs = await asyncio.to_thread(jobs.all_jobs)
+                # Only what changed since last time. This stats files on disk, so
+                # it stays off the event loop.
+                news = await asyncio.to_thread(jobs.changes, last_rev)
+                last_rev = news["rev"]
                 payload = json.dumps(
                     {
-                        "jobs": all_jobs,
+                        "jobs": news["jobs"],
+                        "ids": news["ids"],
                         "active": jobs.active_count(),
                         "disk": guards.snapshot(),
                     }

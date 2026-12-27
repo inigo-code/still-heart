@@ -35,18 +35,20 @@ DEFAULTS = {
     "skip_existing": True,
 }
 
+# A part the site doesn't give is left out. Links straight to a picture all came out as
+# "None_None.jpg", so the second one was skipped as already saved.
 FILENAME_PRESETS = {
     "original": "{filename}.{extension}",
-    "numbered": "{num:>04}_{filename}.{extension}",
-    "titled": "{title}_{num:>03}.{extension}",
-    "id": "{id}_{num:>03}.{extension}",
+    "numbered": "{num:?/_/>04}{filename}.{extension}",
+    "titled": "{title|filename}{num:?_//>03}.{extension}",
+    "id": "{id|filename}{num:?_//>03}.{extension}",
     "custom": None,
 }
 
 DIRECTORY_PRESETS = {
-    "site_author": ["{category}", "{author|uploader|user[name]|user|artist}"],
-    "site_album": ["{category}", "{title|album|chapter|search_tags|id}"],
-    "site_date": ["{category}", "{date:%Y-%m}", "{author|uploader|user[name]|user}"],
+    "site_author": ["{category}", "{author|uploader|user[name]|user|artist:?//}"],
+    "site_album": ["{category}", "{title|album|chapter|search_tags|id:?//}"],
+    "site_date": ["{category}", "{date:?//%Y-%m}", "{author|uploader|user[name]|user:?//}"],
     "flat": ["{category}"],
     "custom": None,
 }
@@ -139,10 +141,10 @@ def save(updates: dict) -> dict:
                 try:
                     path.mkdir(parents=True, exist_ok=True)
                 except OSError as exc:
-                    raise ValueError(f"Cannot use that folder: {exc}") from exc
+                    raise ValueError("That folder can't be used. Choose another one.") from exc
                 current[key] = str(path.resolve())
             elif key == "max_active":
-                current[key] = _clamp(value, 1, 8, int, "Concurrent albums")
+                current[key] = _clamp(value, 1, 8, int, "Albums at once")
             elif key in {"min_free_gb", "warn_free_gb"}:
                 current[key] = _clamp(value, 0.0, 100000.0, float, "Free space limit")
             elif key == "min_width":
@@ -152,7 +154,7 @@ def save(updates: dict) -> dict:
             elif key == "retries":
                 current[key] = _clamp(value, 0, 20, int, "Retries")
             elif key == "scan_limit":
-                current[key] = _clamp(value, 20, 2000, int, "Scan preview size")
+                current[key] = _clamp(value, 20, 2000, int, "Pictures per scan")
             elif key == "accepted_terms":
                 current[key] = bool(value)
             elif key in {"use_archive", "write_metadata", "write_tags", "skip_existing"}:

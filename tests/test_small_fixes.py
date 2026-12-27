@@ -91,9 +91,11 @@ class TestPicker(unittest.TestCase):
         with self.assertRaises(ValueError):
             dialogs.pick_path("printer")
 
-    def test_script_reads_the_path_from_the_environment(self):
-        self.assertIn("$env:STILLS_PICK_INITIAL", dialogs._SCRIPT)
-        self.assertNotIn("initial", dialogs._SCRIPT.lower().split("stills_pick_initial")[-1][:40])
+    def test_a_closed_dialog_gives_an_empty_path(self):
+        with mock.patch.object(dialogs.winui, "pick_files", return_value=[]):
+            self.assertEqual(dialogs.pick_path("file", "C:\\"), "")
+        with mock.patch.object(dialogs.winui, "pick_folder", return_value="D:\\Pictures"):
+            self.assertEqual(dialogs.pick_path("folder", "C:\\"), "D:\\Pictures")
 
 
 class TestRetries(unittest.TestCase):
